@@ -266,8 +266,13 @@
             </tr>
             <tr>
                 <td><span class="method method-get">GET</span></td>
-                <td class="endpoint">/api/v1/nft/:contract/:tokenId/transfers</td>
-                <td>Transfer history for an NFT</td>
+                <td class="endpoint">/api/v1/collection/:contract/items</td>
+                <td>Collection item index &mdash; every token, or one wallet's tokens with <code>?owner=</code></td>
+            </tr>
+            <tr>
+                <td><span class="method method-get">GET</span></td>
+                <td class="endpoint">/api/v1/collection/:contract/transfers</td>
+                <td>Transfer feed &mdash; every mint/burn/transfer since a block, cursor-paged (<code>?token_id=</code> for one NFT)</td>
             </tr>
             <tr>
                 <td><span class="method method-get">GET</span></td>
@@ -622,23 +627,96 @@ POST /api/v1/nft/owners</code></pre>
   ]
 }</code></pre>
 
-        <!-- Transfer History -->
-        <h3 id="ep-transfers">Transfer History</h3>
-        <pre><code>GET /api/v1/nft/:contract_address/:token_id/transfers</code></pre>
-        <p>Returns the full transfer history for a specific NFT, from mint to present.</p>
+        <!-- Collection Items -->
+        <h3 id="ep-items">Collection Items (item index)</h3>
+        <pre><code>GET /api/v1/collection/:contract_address/items?page=1&amp;limit=50
+GET /api/v1/collection/:contract_address/items?owner=0x...</code></pre>
+        <p>The single source of truth for a collection's token enumeration: ownership, names, cached images and the transferable flag, keyed by <code>tokenId</code>. Build grids and inventories from this and join your own data (listings, prices, rarity) by <code>(contractAddress, tokenId)</code>. For plain ERC-721 contracts with no on-chain enumeration (for example EtherFantasy PentaPet on Pentagon Chain) this is the only way to list a wallet's tokens without crawling the chain.</p>
+        <p>This endpoint and its <code>?owner=</code> filter are a <strong>stable, committed contract</strong>: fields may be added, never renamed or removed.</p>
+
+        <p><strong>Query parameters:</strong></p>
+        <table>
+            <tr><th>Param</th><th>Default</th><th>Notes</th></tr>
+            <tr><td class="endpoint">page</td><td>1</td><td>1-based page number</td></tr>
+            <tr><td class="endpoint">limit</td><td>50</td><td><strong>Max 200</strong>; larger values are clamped silently. <code>pageSize</code> in the response echoes the effective value.</td></tr>
+            <tr><td class="endpoint">owner</td><td>&mdash;</td><td>Return only this wallet's tokens. Case-insensitive; TON addresses match in any user-friendly or raw form.</td></tr>
+            <tr><td class="endpoint">include</td><td>&mdash;</td><td><code>traits</code> and/or <code>rarity</code>, comma-separated, to embed attributes and rarity per item (omitted by default for a lean payload).</td></tr>
+            <tr><td class="endpoint">transferable</td><td>&mdash;</td><td><code>true</code> = tradable tokens only, <code>false</code> = soulbound/locked only.</td></tr>
+        </table>
 
         <p><strong>Response:</strong></p>
         <pre><code>{
-  "transfers": [
+  "contractAddress": "0xBF01e486C8315487362e14f32c5b2F05402cd766",
+  "chain": 3344,
+  "collection": "EtherFantasy PentaPet",
+  "total": 11,
+  "page": 1,
+  "limit": 50,
+  "pageSize": 50,
+  "items": [
     {
-      "from": "0x0000000000000000000000000000000000000000",
-      "to": "0x37224cfd71347da6f097c94b8649f9c552f803c9",
-      "tx_hash": "0xabc123...",
-      "block_number": 1234567,
-      "timestamp": "2026-01-15T12:30:00Z"
+      "tokenId": "10",
+      "name": "Pudde #10",
+      "owner": "0x03ae56d44437f55db0847e57a13637a0e8659294",
+      "image": "https://images.pfpvault.com/3344/0xbf01e486.../10.webp",
+      "imageOriginal": "https://api.etherfantasy.com/api/pets/image/10",
+      "fileType": "image",
+      "mediaType": "image",
+      "standard": "ERC721",
+      "transferable": true,
+      "updatedAt": "2026-07-12T07:30:39+00:00"
     }
   ]
 }</code></pre>
+        <p><strong>Paging:</strong> items are ordered by <code>tokenId</code> <em>as text</em> (lexicographic: <code>"10"</code> sorts before <code>"4"</code>), which is stable for paging but not numeric; sort client-side if you need numeric order. <code>total</code> is a real count over the filtered set, so page while <code>page &times; limit &lt; total</code>. <code>tokenId</code> is a string.</p>
+        <p><strong>Freshness:</strong> Pentagon Chain (3344) collections are on the realtime listener with a 5-minute scanner as catch-up, so a mint or transfer normally appears within about a minute, worst case about five. A burn is a transfer to the zero address, so the token leaves <code>?owner=</code> results on the same schedule. Treat "not listed yet" as pending, not missing; confirm with <code>ownerOf()</code> on chain if you need certainty right after a transaction.</p>
+        <p><strong>Rate limits:</strong> public calls are 10/minute per IP; an app key (<code>X-PG-App-Key</code>, scope <code>nft-data</code>) gets 100/minute. Mobile clients behind carrier NAT should go through a backend proxy with an app key rather than calling directly. There is no single-token path under <code>/collection/</code>; use <code>?owner=</code>, <a href="#ep-token">/api/v1/nft/:contract/:tokenId</a>, or <a href="#ep-owner">/api/v1/nft/owner/:address</a> for everything a wallet holds across collections.</p>
+
+        <!-- Transfer Feed -->
+        <h3 id="ep-transfers">Transfer Feed (change log)</h3>
+        <pre><code>GET /api/v1/collection/:contract_address/transfers?since_block=5440000&amp;limit=500
+GET /api/v1/collection/:contract_address/transfers?cursor=1298876
+GET /api/v1/collection/:contract_address/transfers?token_id=9575</code></pre>
+        <p>Every Transfer event we have indexed for a collection, oldest first. Follow ownership changes without running your own chain scanner: call once with <code>since_block</code> (or <code>since</code>), store the <code>nextCursor</code> you get back, and poll from it. Added 2026-12-08; replaces the per-token <code>/api/v1/nft/:contract/:tokenId/transfers</code> path formerly listed here, which never shipped.</p>
+
+        <p><strong>Query parameters:</strong></p>
+        <table>
+            <tr><th>Param</th><th>Default</th><th>Notes</th></tr>
+            <tr><td class="endpoint">since_block</td><td>&mdash;</td><td>Transfers with <code>blockNumber</code> &gt; this value. First call only.</td></tr>
+            <tr><td class="endpoint">since</td><td>&mdash;</td><td>ISO-8601 instant; transfers with <code>blockTimestamp</code> after it. Alternative to <code>since_block</code>.</td></tr>
+            <tr><td class="endpoint">cursor</td><td>&mdash;</td><td>Continue after this row id (the previous response's <code>nextCursor</code>). Takes precedence over <code>since_block</code>/<code>since</code>. Exact: no gaps or repeats even when one block holds many transfers.</td></tr>
+            <tr><td class="endpoint">token_id</td><td>&mdash;</td><td>Only this token (its full history, mint to present).</td></tr>
+            <tr><td class="endpoint">wallet</td><td>&mdash;</td><td>Only transfers where this address is the sender or the receiver.</td></tr>
+            <tr><td class="endpoint">limit</td><td>100</td><td><strong>Max 500.</strong></td></tr>
+        </table>
+
+        <p><strong>Response:</strong></p>
+        <pre><code>{
+  "contractAddress": "0x8F83c6122Dd4d275B53a7846B3D3dB29Cca1e698",
+  "chain": 3344,
+  "collection": "Ether Fantasy Character",
+  "count": 2,
+  "limit": 2,
+  "hasMore": true,
+  "nextCursor": 1297001,
+  "complete": true,
+  "completeSinceBlock": 2619894,
+  "transfers": [
+    {
+      "tokenId": "9575",
+      "from": "0x0000000000000000000000000000000000000000",
+      "to": "0x37224cfd71347da6f097c94b8649f9c552f803c9",
+      "txHash": "0xabc123...",
+      "blockNumber": 5442028,
+      "blockTimestamp": "2026-12-04T16:45:19+00:00",
+      "kind": "mint",
+      "source": "listener"
+    }
+  ]
+}</code></pre>
+        <p><strong>Fields:</strong> <code>kind</code> is <code>mint</code> (from the zero address), <code>burn</code> (to the zero address) or <code>transfer</code>. <code>source</code> says which indexer wrote the row (<code>listener</code>, <code>scanner</code>, <code>backfill*</code>). Addresses are lowercase; <code>tokenId</code> is a string.</p>
+        <p><strong>Paging:</strong> ordered by <code>blockNumber</code>, then row id. While <code>hasMore</code> is true, call again with <code>?cursor=nextCursor</code>; <code>nextCursor</code> is <code>null</code> once you have everything. Keep the last cursor between polls.</p>
+        <p><strong>Completeness:</strong> <code>complete: true</code> means this chain has live sync and the feed is gap-free from <code>completeSinceBlock</code> (the contract's first live-indexed transfer) onward. Rows older than that may be the <em>last</em> transfer per token only (held-since backfill), not full history. Freshness is the same as <a href="#ep-items">items</a>: about a minute on Pentagon Chain, worst case about five.</p>
 
         <!-- Reporting -->
         <h3 id="ep-report">Report an Issue (flag this)</h3>
